@@ -1117,10 +1117,18 @@ impl VelocityTracker {
 /// sample. `None` when the samples are too degenerate to fit (all
 /// simultaneous, for example).
 fn quadratic_velocity_at_newest(times: &[f64], values: &[f64]) -> Option<f64> {
+    // Normalize sample times to [-1, 0] so the 3×3 normal-equation Gram
+    // determinant is dimensionless rather than scaling with Δt⁶ (which
+    // otherwise falls below 1e-12 on 120 Hz and 240 Hz touch input).
+    let scale = times.iter().fold(0.0_f64, |acc, &t| acc.max(t.abs()));
+    if !scale.is_finite() || scale <= f64::EPSILON {
+        return None;
+    }
     let count = times.len() as f64;
     let (mut sum_t1, mut sum_t2, mut sum_t3, mut sum_t4) = (0., 0., 0., 0.);
     let (mut sum_v, mut sum_vt, mut sum_vt2) = (0., 0., 0.);
-    for (&time, &value) in times.iter().zip(values) {
+    for (&raw_time, &value) in times.iter().zip(values) {
+        let time = raw_time / scale;
         let time_squared = time * time;
         sum_t1 += time;
         sum_t2 += time_squared;
@@ -1141,7 +1149,7 @@ fn quadratic_velocity_at_newest(times: &[f64], values: &[f64]) -> Option<f64> {
     let linear_determinant = count * (sum_vt * sum_t4 - sum_t3 * sum_vt2)
         - sum_v * (sum_t1 * sum_t4 - sum_t3 * sum_t2)
         + sum_t2 * (sum_t1 * sum_vt2 - sum_vt * sum_t2);
-    Some(linear_determinant / determinant)
+    Some((linear_determinant / determinant) / scale)
 }
 
 #[cfg(test)]
@@ -2113,6 +2121,43 @@ mod tests {
             velocity.y
         );
         assert_eq!(velocity.x, 0.);
+    }
+
+    #[test]
+    fn flick_velocity_stays_accurate_on_high_refresh_touch_input() {
+        // Uniformly accelerating flick sampled at 240 Hz (3 and 4 samples) and
+        // jittered 120 Hz: the unnormalized 3x3 Gram determinant scales with
+        // Δt⁶ and drops below 1e-12, falling back to the half-speed average.
+        let start = Instant::now();
+        for schedule in [&[0u64, 4, 8][..], &[0u64, 4, 8, 12][..], &[0u64, 7, 15][..]] {
+            let mut velocity_tracker = VelocityTracker::default();
+            for &ms in schedule {
+                let t = ms as f32 / 1000.;
+                velocity_tracker.push(
+                    start + Duration::from_millis(ms),
+                    point(px(0.), px(1000. * t * t)),
+                );
+            }
+            let velocity = velocity_tracker.velocity();
+            let t_last = schedule[schedule.len() - 1] as f32 / 1000.;
+            let release_speed = 2. * 1000. * t_last;
+            assert!(
+                (velocity.y - release_speed).abs() < 1.,
+                "schedule={schedule:?}: expected ≈{release_speed} px/s at release, got {} px/s",
+                velocity.y
+            );
+            assert_eq!(velocity.x, 0.);
+        }
+
+        // Degenerate timestamp inputs must still return None.
+        assert_eq!(
+            quadratic_velocity_at_newest(&[0.0, 0.0, -0.008], &[10.0, 10.0, 0.0]),
+            None
+        );
+        assert_eq!(
+            quadratic_velocity_at_newest(&[0.0, 0.0, 0.0], &[1.0, 2.0, 3.0]),
+            None
+        );
     }
 
     #[test]
