@@ -1119,7 +1119,7 @@ impl VelocityTracker {
 fn quadratic_velocity_at_newest(times: &[f64], values: &[f64]) -> Option<f64> {
     // Normalize sample times to [-1, 0] so the 3×3 normal-equation Gram
     // determinant is dimensionless rather than scaling with Δt⁶ (which
-    // otherwise falls below 1e-12 on 120 Hz and 240 Hz touch input).
+    // otherwise rejects 120 Hz and 240 Hz touch input).
     let scale = times.iter().fold(0.0_f64, |acc, &t| acc.max(t.abs()));
     if !scale.is_finite() || scale <= f64::EPSILON {
         return None;
@@ -1143,7 +1143,12 @@ fn quadratic_velocity_at_newest(times: &[f64], values: &[f64]) -> Option<f64> {
     let determinant = count * (sum_t2 * sum_t4 - sum_t3 * sum_t3)
         - sum_t1 * (sum_t1 * sum_t4 - sum_t3 * sum_t2)
         + sum_t2 * (sum_t1 * sum_t3 - sum_t2 * sum_t2);
-    if determinant.abs() < 1e-12 {
+    // Compare det(VᵀV / n) = det(VᵀV) / n³ against a dimensionless floor so the
+    // check stays independent of both refresh rate and sample count. Uniform
+    // sampling on [-1, 0] gives 2.3e-3 (n = 3) down to 1/2160 ≈ 4.6e-4 as
+    // n -> ∞, while near-simultaneous clusters like [0, -0.1, -16] ms drop to
+    // ~1.4e-6 and would amplify 1 px of jitter into ~10,000 px/s.
+    if determinant.abs() < 1e-4 * count.powi(3) {
         return None;
     }
     let linear_determinant = count * (sum_vt * sum_t4 - sum_t3 * sum_vt2)
@@ -2157,6 +2162,67 @@ mod tests {
         assert_eq!(
             quadratic_velocity_at_newest(&[0.0, 0.0, 0.0], &[1.0, 2.0, 3.0]),
             None
+        );
+    }
+
+    #[test]
+    fn flick_velocity_rejects_near_simultaneous_samples_on_normalized_times() {
+        // Samples at 0, -0.1, and -16 ms relative to the newest sample with 1 px
+        // of noise across the 0.1 ms pair must fall back to the endpoint
+        // average (~1062.5 px/s) instead of amplifying noise to ~10,000 px/s.
+        let start = Instant::now();
+        let mut tracker = VelocityTracker::default();
+        tracker.push(start, point(px(0.), px(0.)));
+        tracker.push(
+            start + Duration::from_micros(15_900),
+            point(px(0.), px(16.)),
+        );
+        tracker.push(
+            start + Duration::from_micros(16_000),
+            point(px(0.), px(17.)),
+        );
+        let velocity = tracker.velocity();
+        let expected_average = 17.0_f32 / 0.016_f32;
+        assert!(
+            (velocity.y - expected_average).abs() < 1.,
+            "expected endpoint average ≈{expected_average} px/s, got {} px/s",
+            velocity.y
+        );
+        assert_eq!(velocity.x, 0.);
+
+        assert_eq!(
+            quadratic_velocity_at_newest(&[0.0, -0.0001, -0.016], &[17.0, 16.0, 0.0]),
+            None
+        );
+        assert_eq!(
+            quadratic_velocity_at_newest(&[0.0, -0.0159, -0.016], &[17.0, 1.0, 0.0]),
+            None
+        );
+        assert_eq!(
+            quadratic_velocity_at_newest(
+                &[0.0, -0.0001, -0.0002, -0.016],
+                &[17.0, 16.0, 16.0, 0.0],
+            ),
+            None
+        );
+
+        // Realistic uneven high-refresh input (240 Hz after a 35 ms stall)
+        // must still use the quadratic fit.
+        let mut uneven = VelocityTracker::default();
+        let schedule = [0u64, 35, 39, 43];
+        for ms in schedule {
+            let t = ms as f32 / 1000.;
+            uneven.push(
+                start + Duration::from_millis(ms),
+                point(px(0.), px(1000. * t * t)),
+            );
+        }
+        let uneven_velocity = uneven.velocity();
+        let release_speed = 2. * 1000. * 0.043;
+        assert!(
+            (uneven_velocity.y - release_speed).abs() < 1.,
+            "expected ≈{release_speed} px/s at release, got {} px/s",
+            uneven_velocity.y
         );
     }
 
